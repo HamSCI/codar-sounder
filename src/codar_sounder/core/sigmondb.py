@@ -24,6 +24,7 @@ import json
 import logging
 import re
 import threading
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Optional
@@ -41,6 +42,8 @@ THRESHOLD_DB = 10.0       # peak over the profile's median
 # the windows sigmondb marks coherent are the ones worth fetching from the station.
 COHERENT_SIGMA_PHI_RAD = np.pi / 4
 PHASE_KEEP_DAYS = 7
+ARRIVAL_KEEP_DAYS = 30    # the daily arrival files kept beside the sink (upload deletes the sink's rows)
+ARRIVAL_WARN_EVERY_S = 300.0
 
 
 def _epoch_ns(t: datetime) -> int:
@@ -228,8 +231,15 @@ class Emitter:
     block of a radiod (the writers hold their own locks)."""
 
     def __init__(self, writers, *, reporter_id: str, detector_version: str,
-                 phase_store: Optional[PhaseStore] = None):
+                 phase_store: Optional[PhaseStore] = None, state_dir=None):
         self.arrival_w, self.capture_w = writers
+        # Arrival rows also go to <state_dir>/arrivals/arrivals-YYYYMMDD.jsonl:
+        # the upload deletes the sink's copies, and chirp-recorder's compare
+        # reads these files.  No state_dir, no files.
+        self.arrivals_dir = Path(state_dir) / "arrivals" if state_dir else None
+        self._arrivals_lock = threading.Lock()
+        self._arrivals_pruned_for: Optional[str] = None
+        self._arrivals_warned_at: Optional[float] = None
         self.phase_store = phase_store
         self.reporter_id = reporter_id or ""
         self.detector_version = detector_version
@@ -253,12 +263,48 @@ class Emitter:
                 detector_version=self.detector_version, duration_s=duration_s,
                 radiod=radiod, phase_store=self.phase_store)
             if arrs:
+                self._keep_arrivals(arrs)
                 self.arrival_w.insert(arrs)
             self.capture_w.insert([cap])
             return len(arrs)
         except Exception as exc:  # noqa: BLE001
             log.warning("sigmondb rows for %.4f MHz failed: %s", centre_hz / 1e6, exc)
             return -1
+
+    def _keep_arrivals(self, arrs) -> None:
+        """Append each row as one JSON line to its UTC day's file.  A failure
+        warns, at most once per ARRIVAL_WARN_EVERY_S, and never reaches the
+        sink insert."""
+        if self.arrivals_dir is None:
+            return
+        try:
+            with self._arrivals_lock:
+                self.arrivals_dir.mkdir(parents=True, exist_ok=True)
+                for row in arrs:
+                    day = row["time"][:10].replace("-", "")   # UTC second, ISO text
+                    path = self.arrivals_dir / f"arrivals-{day}.jsonl"
+                    with open(path, "a") as fh:
+                        fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+                today = arrs[0]["time"][:10].replace("-", "")
+                if self._arrivals_pruned_for != today:
+                    self._prune_arrivals(today)
+        except Exception as exc:  # noqa: BLE001
+            now = time.monotonic()
+            if (self._arrivals_warned_at is None
+                    or now - self._arrivals_warned_at >= ARRIVAL_WARN_EVERY_S):
+                self._arrivals_warned_at = now
+                log.warning("arrival JSONL write failed (%s); sink insert unaffected", exc)
+
+    def _prune_arrivals(self, today: str) -> None:
+        self._arrivals_pruned_for = today
+        cutoff = (datetime.strptime(today, "%Y%m%d").date()
+                  - timedelta(days=ARRIVAL_KEEP_DAYS)).strftime("%Y%m%d")
+        for f in self.arrivals_dir.glob("arrivals-????????.jsonl"):
+            try:
+                if f.stem[len("arrivals-"):] < cutoff:
+                    f.unlink()
+            except OSError:
+                continue
 
     def close(self) -> None:
         for w in (self.arrival_w, self.capture_w):

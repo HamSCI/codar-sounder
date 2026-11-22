@@ -224,3 +224,61 @@ def test_a_source_yielding_pairs_still_runs(tmp_path, monkeypatch):
                         lambda self, rx, utc, anchor=None: seen.append(anchor))
     d.run()
     assert seen == [None]
+
+
+# --- arrival rows kept beside the sink: the upload deletes them -------------
+
+class _Sink:
+    def __init__(self):
+        self.rows = []
+    def insert(self, rows):
+        self.rows.extend(rows)
+    def close(self):
+        pass
+
+
+def _emit(em, srf=SRF):
+    rx = _signal(1.2 / 1000, n_sweeps=32)
+    res = dechirp(rx, sample_rate_hz=FS, sweep_rate_hz_per_s=KAPPA, sweep_repetition_hz=srf)
+    return em.emit(result=res,
+                   cpi_start_utc=datetime(2026, 11, 12, 12, 0, 7, tzinfo=timezone.utc),
+                   tdma_offset_samples=0, centre_hz=4_463_000.0, period_s=1.0 / srf,
+                   expected=[], duration_s=32.0, anchor=None)
+
+
+def test_an_arrival_lands_in_the_sink_and_the_daily_jsonl_with_the_same_keys(tmp_path):
+    import json
+    arrival, capture = _Sink(), _Sink()
+    em = sdb.Emitter((arrival, capture), reporter_id="", detector_version="t",
+                     state_dir=tmp_path)
+    n = _emit(em)
+    path = tmp_path / "arrivals" / "arrivals-20261112.jsonl"
+    lines = [json.loads(l) for l in path.read_text().splitlines()]
+    assert n >= 1 and len(lines) == len(arrival.rows) == n
+    assert [list(r) for r in lines] == [list(r) for r in arrival.rows]
+    assert list(lines[0]) == list(sr.ARRIVAL_COLUMNS)
+    assert lines == json.loads(json.dumps(arrival.rows))
+
+
+def test_a_jsonl_write_error_leaves_the_sink_insert_intact(tmp_path):
+    arrival, capture = _Sink(), _Sink()
+    (tmp_path / "arrivals").write_text("a file where the directory belongs")
+    em = sdb.Emitter((arrival, capture), reporter_id="", detector_version="t",
+                     state_dir=tmp_path)
+    n = _emit(em)
+    assert n >= 1 and len(arrival.rows) == n and len(capture.rows) == 1
+
+
+def test_the_arrival_files_prune_at_30_days_once_a_day(tmp_path):
+    d = tmp_path / "arrivals"
+    d.mkdir()
+    old, keep = d / "arrivals-20261012.jsonl", d / "arrivals-20261014.jsonl"  # 31 d, 29 d
+    old.write_text("{}\n")
+    keep.write_text("{}\n")
+    em = sdb.Emitter((_Sink(), _Sink()), reporter_id="", detector_version="t",
+                     state_dir=tmp_path)
+    _emit(em)
+    assert not old.exists() and keep.exists()
+    old.write_text("{}\n")                       # a second emit the same day does not rescan
+    _emit(em)
+    assert old.exists()

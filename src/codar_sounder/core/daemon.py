@@ -468,13 +468,14 @@ def _make_sigmondb_emitter(reporter_id, config=None):
         log.warning("sigmondb rows off (%s); update hamsci-dsp", exc)
         return None
     cfg = config or {}
+    state_dir = cfg.get("paths", {}).get("output_dir", "/var/lib/codar-sounder")
     store = sigmondb.PhaseStore(
-        cfg.get("paths", {}).get("output_dir", "/var/lib/codar-sounder"),
+        state_dir,
         keep_days=int(cfg.get("processing", {}).get("phase_series_days",
                                                     sigmondb.PHASE_KEEP_DAYS)))
     return sigmondb.Emitter(sigmondb.make_writers(), reporter_id=reporter_id or "",
                             detector_version=f"codar-sounder/{__version__}",
-                            phase_store=store)
+                            phase_store=store, state_dir=state_dir)
 
 
 class SounderDaemon:
