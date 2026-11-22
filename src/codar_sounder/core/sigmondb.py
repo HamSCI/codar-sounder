@@ -25,7 +25,7 @@ import logging
 import re
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -44,6 +44,11 @@ COHERENT_SIGMA_PHI_RAD = np.pi / 4
 PHASE_KEEP_DAYS = 7
 ARRIVAL_KEEP_DAYS = 30    # the daily arrival files kept beside the sink (upload deletes the sink's rows)
 ARRIVAL_WARN_EVERY_S = 300.0
+
+
+def _host_today() -> date:
+    """The host's UTC date: housekeeping counts its days from here, never from a row's label."""
+    return datetime.now(timezone.utc).date()
 
 
 def _epoch_ns(t: datetime) -> int:
@@ -238,7 +243,7 @@ class Emitter:
         # reads these files.  No state_dir, no files.
         self.arrivals_dir = Path(state_dir) / "arrivals" if state_dir else None
         self._arrivals_lock = threading.Lock()
-        self._arrivals_pruned_for: Optional[str] = None
+        self._arrivals_pruned_for: Optional[date] = None
         self._arrivals_warned_at: Optional[float] = None
         self.phase_store = phase_store
         self.reporter_id = reporter_id or ""
@@ -285,7 +290,7 @@ class Emitter:
                     path = self.arrivals_dir / f"arrivals-{day}.jsonl"
                     with open(path, "a") as fh:
                         fh.write(json.dumps(row, separators=(",", ":")) + "\n")
-                today = arrs[0]["time"][:10].replace("-", "")
+                today = _host_today()
                 if self._arrivals_pruned_for != today:
                     self._prune_arrivals(today)
         except Exception as exc:  # noqa: BLE001
@@ -295,10 +300,10 @@ class Emitter:
                 self._arrivals_warned_at = now
                 log.warning("arrival JSONL write failed (%s); sink insert unaffected", exc)
 
-    def _prune_arrivals(self, today: str) -> None:
+    def _prune_arrivals(self, today: date) -> None:
+        """Delete files dated more than ARRIVAL_KEEP_DAYS before the host's date."""
         self._arrivals_pruned_for = today
-        cutoff = (datetime.strptime(today, "%Y%m%d").date()
-                  - timedelta(days=ARRIVAL_KEEP_DAYS)).strftime("%Y%m%d")
+        cutoff = (today - timedelta(days=ARRIVAL_KEEP_DAYS)).strftime("%Y%m%d")
         for f in self.arrivals_dir.glob("arrivals-????????.jsonl"):
             try:
                 if f.stem[len("arrivals-"):] < cutoff:

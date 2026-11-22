@@ -237,11 +237,11 @@ class _Sink:
         pass
 
 
-def _emit(em, srf=SRF):
+def _emit(em, srf=SRF, year=2026):
     rx = _signal(1.2 / 1000, n_sweeps=32)
     res = dechirp(rx, sample_rate_hz=FS, sweep_rate_hz_per_s=KAPPA, sweep_repetition_hz=srf)
     return em.emit(result=res,
-                   cpi_start_utc=datetime(2026, 11, 12, 12, 0, 7, tzinfo=timezone.utc),
+                   cpi_start_utc=datetime(year, 11, 12, 12, 0, 7, tzinfo=timezone.utc),
                    tdma_offset_samples=0, centre_hz=4_463_000.0, period_s=1.0 / srf,
                    expected=[], duration_s=32.0, anchor=None)
 
@@ -269,7 +269,13 @@ def test_a_jsonl_write_error_leaves_the_sink_insert_intact(tmp_path):
     assert n >= 1 and len(arrival.rows) == n and len(capture.rows) == 1
 
 
-def test_the_arrival_files_prune_at_30_days_once_a_day(tmp_path):
+def _host_date(monkeypatch, y, m, d):
+    from datetime import date
+    monkeypatch.setattr(sdb, "_host_today", lambda: date(y, m, d), raising=False)
+
+
+def test_the_arrival_files_prune_at_30_days_once_a_day(tmp_path, monkeypatch):
+    _host_date(monkeypatch, 2026, 11, 12)
     d = tmp_path / "arrivals"
     d.mkdir()
     old, keep = d / "arrivals-20261012.jsonl", d / "arrivals-20261014.jsonl"  # 31 d, 29 d
@@ -282,3 +288,19 @@ def test_the_arrival_files_prune_at_30_days_once_a_day(tmp_path):
     old.write_text("{}\n")                       # a second emit the same day does not rescan
     _emit(em)
     assert old.exists()
+
+
+def test_a_row_dated_a_year_ahead_deletes_nothing(tmp_path, monkeypatch):
+    """Pruning counts from the host's UTC date, not from a row's label."""
+    _host_date(monkeypatch, 2026, 11, 12)
+    d = tmp_path / "arrivals"
+    d.mkdir()
+    files = [d / f"arrivals-{s}.jsonl" for s in ("20261012", "20261014", "20261110")]
+    for f in files:
+        f.write_text("{}\n")
+    em = sdb.Emitter((_Sink(), _Sink()), reporter_id="", detector_version="t",
+                     state_dir=tmp_path)
+    _emit(em, year=2027)
+    assert all(f.exists() for f in files[1:])      # within 30 d of the host date: kept
+    assert not files[0].exists()                   # 31 d old by the host's date: housekeeping
+    assert (d / "arrivals-20271112.jsonl").exists()
