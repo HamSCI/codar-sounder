@@ -71,7 +71,13 @@ rows, one capture row per CPI and up to eight arrivals per sweep
 group.  hs-uploader ships them in their own tars, through the
 wsprdaemon.org gateways, to sigmondb (pipelines
 `codar-sigmondb-arrival` and `codar-sigmondb-capture` in
-`deploy.toml`).  These rows need hamsci-dsp 0.9.0 or later; an
+`deploy.toml`).  An arrival's `delay_ns` counts from the radar's
+sweep start, folded into the sweep period from the UTC second, as
+the sigmondb schema defines it.  The replica starts its sweep at
+the channel centre, which the radar crosses half a sweep after it
+starts, so the rows take that half sweep back off.  Releases
+before 0.8.0 left it in: their `delay_ns` reads half a sweep late
+(0.5 s for a 1 s sweep).  These rows need hamsci-dsp 0.9.0 or later; an
 older hamsci-dsp turns them off and keeps the JSONL.  The
 per-sweep phase and amplitude series stay on the station, under
 `<output_dir>/<radiod>/phase/`, for `processing.phase_series_days`

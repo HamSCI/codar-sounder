@@ -2,7 +2,8 @@
 
 The rows keep absolute time: a CPI starts wherever its anchor fell, the
 replica starts at CPI start minus the TDMA offset, and an arrival's delay
-folds CPI start - TDMA offset + tau into the sweep period from the UTC second.
+folds the arrival of the sweep START (the replica's start minus half a sweep,
+plus tau) into the sweep period from the UTC second.
 A synthetic chirp at a known delay must come back at that delay, and the
 search must see the whole period, ground wave included.
 """
@@ -25,9 +26,11 @@ N = int(FS / SRF)
 
 def _signal(delay_s, n_sweeps=8, start_into_sweep_s=0.0, snr_amp=1.0, seed=0):
     """Received chirp: the radar's sweeps start on the UTC second; our first
-    sample lands start_into_sweep_s after one of them; the path adds delay_s."""
+    sample lands start_into_sweep_s after one of them; the path adds delay_s.
+    Each sweep spans the band around the centre, so it crosses the centre at
+    mid-sweep (the golden captures; hamsci-dsp's waveform)."""
     t = np.arange(n_sweeps * N) / FS + start_into_sweep_s - delay_s
-    tin = np.mod(t, 1.0 / SRF)
+    tin = np.mod(t, 1.0 / SRF) - 0.5 / SRF
     s = snr_amp * np.exp(1j * np.pi * KAPPA * tin * tin)
     rng = np.random.default_rng(seed)
     noise = (rng.standard_normal(s.size) + 1j * rng.standard_normal(s.size)) * 0.05
@@ -304,3 +307,107 @@ def test_a_row_dated_a_year_ahead_deletes_nothing(tmp_path, monkeypatch):
     assert all(f.exists() for f in files[1:])      # within 30 d of the host date: kept
     assert not files[0].exists()                   # 31 d old by the host's date: housekeeping
     assert (d / "arrivals-20271112.jsonl").exists()
+
+
+# --- the half sweep (ledger codar-sounder-half-sweep-delay) -----------------
+# The replica sweeps f = k t from the channel centre; a CODAR sweep crosses
+# the centre half a sweep after it starts.  delay_ns counts from the sweep
+# start (sigmondb schema; wd30 publish.py; hamsci-dsp gated()), so a chirp at
+# a known delay must come back there, within one range bin, 1 / (P |k|).
+
+def _band_chirp(kappa, period_s, sweep_s, tau_s, *, gate_period_s=None, n_periods=8,
+                start_into_sweep_s=0.0):
+    """A chirp that sweeps the band around the centre in sweep_s, starting
+    tau_s after the UTC second (silent for the rest of a longer period); an
+    optional 50 % on/off gate, phase 0 at the sweep start."""
+    n = int(round(period_s * FS))
+    t = np.arange(n_periods * n) / FS + start_into_sweep_s - tau_s
+    u = np.mod(t, period_s)
+    s = np.exp(1j * np.pi * kappa * (u - sweep_s / 2) ** 2) * (u < sweep_s)
+    if gate_period_s is not None:
+        s = s * (np.mod(u / gate_period_s, 1.0) < 0.5)
+    return s.astype(np.complex64)
+
+
+def _fold_err_ns(got_ns, want_ns, period_s):
+    p = round(period_s * 1e9)
+    return abs((got_ns - want_ns + p // 2) % p - p // 2)
+
+
+SHAPES = {   # name: (period_s, sweep_s or None, gate_period_s or None)
+    "continuous": (1.0, None, None),
+    "continuous-gated-on-off": (1.0, None, 1945.6e-6),
+    "gated-sweep-0.5s": (1.0, 0.5, None),
+    "continuous-0.5s-period": (0.5, None, None),
+}
+
+
+@pytest.mark.parametrize("kappa", [KAPPA, -KAPPA], ids=["down", "up"])
+@pytest.mark.parametrize("shape", list(SHAPES))
+@pytest.mark.parametrize("tau_s", [0.0429, 0.3, 0.7])
+def test_a_chirp_at_a_known_delay_comes_back_from_the_sweep_start(shape, kappa, tau_s):
+    period, sweep, gate = SHAPES[shape]
+    tau_s = tau_s % period
+    rx = _band_chirp(kappa, period, sweep or period, tau_s, gate_period_s=gate)
+    res = dechirp(rx, sample_rate_hz=FS, sweep_rate_hz_per_s=kappa,
+                  sweep_repetition_hz=1.0 / period)
+    _, arrs = sdb.rows_for_cpi(
+        result=res, cpi_start_utc=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        tdma_offset_samples=0, centre_hz=4_463_000.0, period_s=period, sweep_s=sweep,
+        reporter_id="X", t_level="T6", expected=[], detector_version="t", duration_s=8.0)
+    best = max(arrs, key=lambda a: a["level_db"])
+    bin_ns = 1e9 / (period * abs(kappa))                  # 38.9 us at 1 s, 4.463 MHz
+    assert _fold_err_ns(best["delay_ns"], round(tau_s * 1e9), period) <= bin_ns
+    assert best["group_key"] == sr.group_key(4_463_000.0, kappa, period, sweep)
+
+
+def test_the_tdma_offset_still_shifts_only_the_replica_after_the_half_sweep():
+    """A TDMA offset from tdma-scan carries the half sweep (its zero-offset
+    replica peaks at the centre crossing); rows_for_cpi must land on the sweep
+    start with or without one."""
+    out = []
+    for tdma in (0, 6400, 32000):
+        rx = _band_chirp(KAPPA, 1.0, 1.0, 0.0012, start_into_sweep_s=0.2)
+        res = dechirp(rx, sample_rate_hz=FS, sweep_rate_hz_per_s=KAPPA,
+                      sweep_repetition_hz=1.0, phase_offset_samples=tdma)
+        _, arrs = sdb.rows_for_cpi(
+            result=res, cpi_start_utc=datetime(2026, 11, 12, 12, 0, 7, 200000,
+                                               tzinfo=timezone.utc),
+            tdma_offset_samples=tdma, centre_hz=4_463_000.0, period_s=1.0,
+            reporter_id="", t_level="T6", expected=[], detector_version="t", duration_s=8.0)
+        out.append(max(arrs, key=lambda a: a["level_db"])["delay_ns"])
+    assert all(_fold_err_ns(d, 1_200_000, 1.0) <= 38_900 for d in out)
+
+
+def test_the_phase_store_counts_from_the_sweep_start(tmp_path):
+    """sweep_start_ns names the radar's sweep start, tau_ns the path delay
+    (as codar.spots reads it), and their sum folds to the row's delay_ns."""
+    import json
+    store = sdb.PhaseStore(tmp_path, keep_days=7)
+    rx = _band_chirp(KAPPA, 1.0, 1.0, 0.0429, n_periods=32)
+    res = dechirp(rx, sample_rate_hz=FS, sweep_rate_hz_per_s=KAPPA, sweep_repetition_hz=1.0)
+    _, arrs = sdb.rows_for_cpi(
+        result=res, cpi_start_utc=datetime(2026, 11, 12, 12, 0, 7, tzinfo=timezone.utc),
+        tdma_offset_samples=0, centre_hz=4_463_000.0, period_s=1.0, reporter_id="",
+        t_level="T6", expected=[], detector_version="t", duration_s=32.0, phase_store=store)
+    (path,) = list(tmp_path.rglob("*.jsonl"))
+    rec = [json.loads(l) for l in path.read_text().splitlines()]
+    top = max(rec, key=lambda r: r["level_db"])
+    assert (top["sweep_start_ns"] + top["tau_ns"]) % 10**9 == top["delay_ns"]
+    assert _fold_err_ns(top["delay_ns"], 42_900_000, 1.0) <= 38_900
+    second = datetime(2026, 11, 12, 12, 0, 7, tzinfo=timezone.utc).timestamp()
+    assert top["sweep_start_ns"] == round(second * 1e9) - 500_000_000
+
+
+def test_the_emitter_passes_the_sweep_duration_through(tmp_path):
+    arrival, capture = _Sink(), _Sink()
+    em = sdb.Emitter((arrival, capture), reporter_id="", detector_version="t")
+    rx = _band_chirp(KAPPA, 1.0, 0.5, 0.3)
+    res = dechirp(rx, sample_rate_hz=FS, sweep_rate_hz_per_s=KAPPA, sweep_repetition_hz=1.0)
+    n = em.emit(result=res, cpi_start_utc=datetime(2026, 11, 12, tzinfo=timezone.utc),
+                tdma_offset_samples=0, centre_hz=4_463_000.0, period_s=1.0, sweep_s=0.5,
+                expected=[], duration_s=8.0, anchor=None)
+    assert n >= 1
+    best = max(arrival.rows, key=lambda a: a["level_db"])
+    assert _fold_err_ns(best["delay_ns"], 300_000_000, 1.0) <= 38_900
+    assert best["group_key"].endswith("sweep0.5s")

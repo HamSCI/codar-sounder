@@ -13,9 +13,21 @@ Two choices differ from codar-sounder's physics path on purpose:
   sweep period; the central analysis says which peak came by ground.
 - Each arrival keeps absolute time.  A CPI starts wherever its anchor fell
   (stream.py anchors the first sample, not a UTC second), and the replica
-  starts at CPI start minus the TDMA offset.  So the arrival falls at
-  CPI start - TDMA offset + tau, with tau = -f_beat / kappa for the mixing
-  rx * conj(replica).  The row folds that instant into the sweep period.
+  starts at CPI start minus the TDMA offset.  The replica sweeps f = kappa t
+  from the channel centre (dechirp.make_replica), but a CODAR sweep spans the
+  band around that centre and crosses it half a sweep after it starts.  So
+  the beat times the centre crossing, and the sweep start arrives at
+  CPI start - TDMA offset - S/2 + tau, with tau = -f_beat / kappa for the
+  mixing rx * conj(replica) and S the sweep duration (the period for a
+  continuous sweep).  The row folds that instant into the sweep period:
+  delay_ns counts from the sweep start, as the sigmondb schema, wd30 and
+  hamsci-dsp define it.  Releases before 0.8.0 left out the S/2, so their
+  delay_ns reads half a sweep late (ledger codar-sounder-half-sweep-delay).
+
+  The correction lives here, not in make_replica, on purpose.  tdma-scan
+  finds offsets with the same centre-start replica, so a configured TDMA
+  offset already carries the S/2 and codar.spots stays right; a replica
+  started at the band edge would move every configured offset by S/2.
 """
 from __future__ import annotations
 
@@ -76,23 +88,39 @@ def _peaks(profile: np.ndarray, max_n: int, threshold_db: float) -> list:
     return out
 
 
+def sweep_duration_s(period_s: float, sweep_s: Optional[float] = None) -> float:
+    """S, the sweep's duration: sweep_s when the group key names it (shorter
+    than the period), else the period.  chirp-recorder's compare.sweep_of
+    reads the same S back from the key."""
+    if sweep_s is not None and sweep_s < period_s - 1e-9:
+        return float(sweep_s)
+    return float(period_s)
+
+
 def rows_for_cpi(
     *, result, cpi_start_utc: datetime, tdma_offset_samples: int, centre_hz: float,
     period_s: float, reporter_id: str, t_level: Optional[str], expected: Iterable[str],
     detector_version: str, duration_s: float, ring_ref: str = "", radiod: str = "",
     phase_store=None, max_arrivals: int = MAX_ARRIVALS, threshold_db: float = THRESHOLD_DB,
+    sweep_s: Optional[float] = None,
 ) -> tuple:
-    """(capture_row, [arrival_rows]) for one dechirped CPI of one sweep group."""
+    """(capture_row, [arrival_rows]) for one dechirped CPI of one sweep group.
+
+    sweep_s names a gated sweep shorter than period_s; None means a
+    continuous sweep, S = period_s."""
     kappa = float(result.sweep_rate_hz_per_s)
     profile = np.abs(result.range_doppler).sum(axis=0).astype(np.float64)
     floor = float(np.median(profile)) if profile.size else 0.0
     prov = sr.provenance(t_level)
-    gkey = sr.group_key(centre_hz, kappa, period_s)
+    gkey = sr.group_key(centre_hz, kappa, period_s, sweep_s)
     srf = 1.0 / period_s
     srf_text = f"{srf:g}"
     from codar_sounder.core.scintillation import compute_scintillation
     start_ns = _epoch_ns(cpi_start_utc)
-    sweep_start_ns = start_ns - round(tdma_offset_samples / result.sample_rate_hz * 1e9)
+    # The radar's sweep start: the replica's zero (its centre crossing) less S/2.
+    half_sweep_ns = round(sweep_duration_s(period_s, sweep_s) * 1e9 / 2)
+    sweep_start_ns = (start_ns - round(tdma_offset_samples / result.sample_rate_hz * 1e9)
+                      - half_sweep_ns)
 
     arrivals = []
     for i in _peaks(profile, max_arrivals, threshold_db):
@@ -254,7 +282,8 @@ class Emitter:
         return self.arrival_w is not None and self.capture_w is not None
 
     def emit(self, *, result, cpi_start_utc, tdma_offset_samples, centre_hz, period_s,
-             expected, duration_s, anchor, radiod: str = "") -> int:
+             expected, duration_s, anchor, radiod: str = "",
+             sweep_s: Optional[float] = None) -> int:
         """Store one CPI's rows; the number of arrivals, or -1 on failure.
         Never raises: the sink must not take the daemon down."""
         if not self.active:
@@ -266,7 +295,7 @@ class Emitter:
                 period_s=period_s, reporter_id=self.reporter_id,
                 t_level=anchor_t_level(anchor), expected=expected,
                 detector_version=self.detector_version, duration_s=duration_s,
-                radiod=radiod, phase_store=self.phase_store)
+                radiod=radiod, phase_store=self.phase_store, sweep_s=sweep_s)
             if arrs:
                 self._keep_arrivals(arrs)
                 self.arrival_w.insert(arrs)
