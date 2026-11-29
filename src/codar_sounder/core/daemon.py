@@ -757,6 +757,13 @@ class SounderDaemon:
         if hasattr(self.iq_source, "stop"):
             self.iq_source.stop()
 
+    def recycle_source(self) -> None:
+        """End the current run so the supervisor restarts it with a fresh
+        channel; a source without ``recycle`` (synthetic) is left alone."""
+        recycle = getattr(self.iq_source, "recycle", None)
+        if recycle is not None:
+            recycle()
+
     def _sigmondb_hook(self, tx: dict, expected: list):
         emitter = self.sigmondb
         centre = float(tx["center_freq_hz"])
@@ -956,6 +963,11 @@ class MultiBlockDaemon:
                     if state == "stale" else "down",
                     ",".join(p.station_id for p in blk.daemon.pipelines),
                 )
+                if state == "stale":
+                    # A silent stream never ends on its own (a radiod
+                    # restart drops the channel): end the run so the
+                    # restart re-asks radiod for it.
+                    blk.daemon.recycle_source()
             blk.state = state
         healthy = [b for b in self.blocks if b.state == "healthy"]
         if changed:

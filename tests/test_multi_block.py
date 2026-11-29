@@ -160,15 +160,18 @@ class _FakeSource:
     """Stand-in for RadiodIQSource: yields ``n_cpis`` CPIs, or raises."""
 
     def __init__(self, n_cpis: int = 3, raise_exc: bool = False,
-                 delay_s: float = 0.0, **kw):
+                 delay_s: float = 0.0, hang: bool = False, **kw):
         self.kw = kw
         self.delay_s = delay_s
         self.n_cpis = n_cpis
         self.raise_exc = raise_exc
+        self.hang = hang          # after n_cpis, go silent without ending
         self.anchor = None
         self._stopped = threading.Event()
+        self._recycled = threading.Event()
 
     def __iter__(self):
+        self._recycled.clear()
         if self.raise_exc:
             raise RuntimeError("radiod went away")
         for _ in range(self.n_cpis):
@@ -177,9 +180,14 @@ class _FakeSource:
                 return
             yield (np.zeros(16, dtype=np.complex64),
                    datetime.now(timezone.utc))
+        while self.hang and not (self._stopped.is_set() or self._recycled.is_set()):
+            time.sleep(0.01)
 
     def stop(self):
         self._stopped.set()
+
+    def recycle(self):
+        self._recycled.set()
 
 
 @pytest.fixture
@@ -259,6 +267,27 @@ class TestMultiBlockDaemon:
         d.stop()
         t.join(5)
         assert len(fake_sources.processed) >= 3
+
+    def test_stale_block_is_recycled(self, fake_sources, tmp_path):
+        """A block whose stream goes silent without ending (radiod
+        restarted, its channel gone) used to stay dark for good, while a
+        healthy block on the same unit kept the watchdog fed.  A stale
+        block now ends its run, so the restart re-asks radiod for the
+        channel."""
+        a = _block("codar-4550khz", _tx("A1", 4_550_000))
+        fake_sources.fates[4_550_000] = {"n_cpis": 1, "hang": True}
+        d = daemon_mod.MultiBlockDaemon(
+            _config(a, output_dir=str(tmp_path)), [a],
+            restart_backoff_s=0.0, poll_s=0.01)
+        d.stale_after_s = 0.2
+        t = threading.Thread(target=d.run, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 5
+        while len(fake_sources.processed) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        d.stop()
+        t.join(5)
+        assert len(fake_sources.processed) >= 3, fake_sources.processed
 
     def test_no_radiod_id_runs_every_block(self, fake_sources, tmp_path):
         a = _block("codar-4550khz", _tx("A1", 4_550_000))

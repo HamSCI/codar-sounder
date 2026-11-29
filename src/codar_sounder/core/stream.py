@@ -262,6 +262,9 @@ class RadiodIQSource:
             maxsize=self.CPI_QUEUE_MAX)
         self._reset_assembly()
         self._stopped = threading.Event()
+        # recycle(): end this run's iteration without stopping the source for
+        # good, so the supervisor's restart re-asks radiod for the channel.
+        self._recycle = threading.Event()
         # Anchor state for RTP-derived CPI timestamps (METROLOGY.md §4.5
         # RTP-reference invariant).  Captured on the first packet's
         # quality block; consumed in __iter__ to compute each CPI's
@@ -633,13 +636,14 @@ class RadiodIQSource:
             on_samples=self._on_samples,
         )
         self._stream.start()
+        self._recycle.clear()
 
         anchor_epoch: Optional[int] = None
         anchor_utc: Optional[datetime] = None
         epoch_anchor = None
         n = self.cpi_n_samples
         try:
-            while not self._stopped.is_set():
+            while not (self._stopped.is_set() or self._recycle.is_set()):
                 try:
                     buf, k, epoch, epoch_rtp, epoch_wall = self._cpi_queue.get(timeout=1.0)
                 except Exception:
@@ -698,6 +702,15 @@ class RadiodIQSource:
 
     def stop(self) -> None:
         self._stopped.set()
+
+    def recycle(self) -> None:
+        """End the current iteration, leaving the source usable.  The
+        supervisor calls it for a block gone stale: a radiod restart takes
+        the channel away while the old stream just falls silent, so only a
+        new ``ensure_channel`` (the next iteration's) brings data back."""
+        log.warning("RadiodIQSource: recycling the stream on %s (%s)",
+                    self.radiod_status_dns, int(self.center_freq_hz))
+        self._recycle.set()
 
 
 # ---------------------------------------------------------------------------
