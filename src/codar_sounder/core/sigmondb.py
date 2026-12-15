@@ -102,12 +102,14 @@ def rows_for_cpi(
     period_s: float, reporter_id: str, t_level: Optional[str], expected: Iterable[str],
     detector_version: str, duration_s: float, ring_ref: str = "", radiod: str = "",
     phase_store=None, max_arrivals: int = MAX_ARRIVALS, threshold_db: float = THRESHOLD_DB,
-    sweep_s: Optional[float] = None,
+    sweep_s: Optional[float] = None, timing_engineering: Optional[dict] = None,
 ) -> tuple:
     """(capture_row, [arrival_rows]) for one dechirped CPI of one sweep group.
 
     sweep_s names a gated sweep shorter than period_s; None means a
-    continuous sweep, S = period_s."""
+    continuous sweep, S = period_s.  timing_engineering (text keys, as
+    anchor_coast_engineering gives) joins every row's engineering."""
+    timing_eng = dict(timing_engineering or {})
     kappa = float(result.sweep_rate_hz_per_s)
     profile = np.abs(result.range_doppler).sum(axis=0).astype(np.float64)
     floor = float(np.median(profile)) if profile.size else 0.0
@@ -159,7 +161,8 @@ def rows_for_cpi(
                          "phase_coherent": "1" if coherent else "0",
                          "tdma_offset_samples": str(tdma_offset_samples),
                          "t_level": t_level or "", "bin": str(i),
-                         "sweeps_rejected": str(getattr(result, "n_sweeps_rejected", 0))},
+                         "sweeps_rejected": str(getattr(result, "n_sweeps_rejected", 0)),
+                         **timing_eng},
             **prov))
 
     expected = list(expected)
@@ -172,7 +175,7 @@ def rows_for_cpi(
         n_expected=len(expected), n_found=len(arrivals),
         detector_version=detector_version, ring_ref=ring_ref,
         engineering={"radiod": radiod, "t_level": t_level or "",
-                     "sweep_repetition_hz": srf_text}, **prov)
+                     "sweep_repetition_hz": srf_text, **timing_eng}, **prov)
     return capture, arrivals
 
 
@@ -248,15 +251,47 @@ def make_writers():
     return None, None
 
 
-def anchor_t_level(anchor) -> Optional[str]:
-    """The timing tier an AnchorUTC rode: the authority's active T-level
-    when its offset applied to an RTP-referenced anchor, else None."""
+#: t_level of a row labelled during an A0 coast (hamsci-dsp 0.19.0): the
+#: station's last time source failed and hf-timestd holds the offset it had.
+COAST = "coast"
+
+
+def _applied_snapshot(anchor):
+    """The snapshot whose offset labelled an RTP-referenced anchor, or None."""
     snap = getattr(anchor, "snapshot", None)
     if anchor is None or not getattr(anchor, "rtp_referenced", False) or snap is None:
         return None
-    if not getattr(snap, "offset_usable", False):
+    return snap if getattr(snap, "offset_usable", False) else None
+
+
+def anchor_t_level(anchor) -> Optional[str]:
+    """The timing tier an AnchorUTC rode: the authority's active T-level
+    when its offset applied to an RTP-referenced anchor, "coast" when that
+    offset was an A0 coast's (no tier; hamsci_dsp's
+    AuthoritySnapshot.coasting), else None."""
+    snap = _applied_snapshot(anchor)
+    if snap is None:
         return None
+    if getattr(snap, "coasting", False):
+        return COAST
     return getattr(snap, "t_level_active", None)
+
+
+def anchor_coast_engineering(anchor) -> dict:
+    """Engineering keys for a coast row: the standard fields that say what a
+    coast is and how far off its time could be, as text.  ``time_uncertainty_ns``
+    is hf-timestd's U at k = 2 (``time_coverage_factor``), as published for
+    this CPI's snapshot, not halved.  Empty for any other anchor.
+
+    These ride in ``engineering``, not the provenance block: wd30 counts a
+    row for offsets by ``origin`` and ``u_epoch_ns``, and a coast row, like
+    any non-T6 row, keeps that block null."""
+    snap = _applied_snapshot(anchor)
+    if snap is None or not getattr(snap, "coasting", False):
+        return {}
+    std = getattr(snap, "standard", None) or {}
+    keys = ("clock_state", "time_method", "time_uncertainty_ns", "time_coverage_factor")
+    return {k: "" if std.get(k) is None else str(std.get(k)) for k in keys}
 
 
 class Emitter:
@@ -294,6 +329,7 @@ class Emitter:
                 tdma_offset_samples=tdma_offset_samples, centre_hz=centre_hz,
                 period_s=period_s, reporter_id=self.reporter_id,
                 t_level=anchor_t_level(anchor), expected=expected,
+                timing_engineering=anchor_coast_engineering(anchor),
                 detector_version=self.detector_version, duration_s=duration_s,
                 radiod=radiod, phase_store=self.phase_store, sweep_s=sweep_s)
             if arrs:

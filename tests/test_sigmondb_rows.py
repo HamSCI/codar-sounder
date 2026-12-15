@@ -411,3 +411,80 @@ def test_the_emitter_passes_the_sweep_duration_through(tmp_path):
     best = max(arrival.rows, key=lambda a: a["level_db"])
     assert _fold_err_ns(best["delay_ns"], 300_000_000, 1.0) <= 38_900
     assert best["group_key"].endswith("sweep0.5s")
+
+
+# --- an A0 coast: named as a coast, with its U --------------------------------
+# hamsci-dsp 0.19.0: an A0 station that lost its last time source keeps the
+# offset it held; hf-timestd publishes no tier, clock_state "holdover", the
+# coast's time_method, a growing U (k = 2) and a coast block.  The rows name
+# the coast; the server-facing provenance block stays null, as for any
+# non-T6 row, so wd30's solver never counts a coast row for offsets.
+
+COAST_METHOD = "hamsci:internal-oscillator-coast"
+
+
+def _coast_snap(*, method=COAST_METHOD, clock_state="holdover", coast=True,
+                u_ns=14_400_000):
+    from hamsci_dsp.timing import AuthoritySnapshot, STANDARD_TIMING_KEYS
+    std = dict.fromkeys(STANDARD_TIMING_KEYS)
+    std.update(time_uncertainty_ns=u_ns, time_coverage_factor=2,
+               time_source="INTERNAL_OSCILLATOR", clock_state=clock_state,
+               time_method=method)
+    return AuthoritySnapshot(
+        utc_published=datetime(2026, 11, 12, 12, 0, 0, tzinfo=timezone.utc),
+        a_level="A0", t_level_active=None, t_level_available=[],
+        t_level_witnesses=[], rtp_to_utc_offset_ns=2_000_000, sigma_ns=None,
+        stations_contributing=[], last_transition_utc=None,
+        disagreement_flags=[], standard=std,
+        coast=({"from_tier": "T3", "since_utc": "2026-11-12T11:00:00Z",
+                "elapsed_s": 3600.0, "rate_ppm": 2.0, "rate_source": "unmeasured"}
+               if coast else None))
+
+
+def _anchor(snap, rtp_referenced=True):
+    from types import SimpleNamespace
+    return SimpleNamespace(snapshot=snap, rtp_referenced=rtp_referenced)
+
+
+def test_a_coast_anchor_names_the_coast():
+    assert sdb.anchor_t_level(_anchor(_coast_snap())) == "coast"
+
+
+@pytest.mark.parametrize("kw", [dict(method="hamsci:none"),
+                                dict(clock_state="free-running"),
+                                dict(coast=False)])
+def test_a_tierless_snapshot_missing_a_coast_marker_names_nothing(kw):
+    assert sdb.anchor_t_level(_anchor(_coast_snap(**kw))) is None
+
+
+def test_a_coast_anchor_not_rtp_referenced_names_nothing():
+    assert sdb.anchor_t_level(_anchor(_coast_snap(), rtp_referenced=False)) is None
+
+
+def test_coast_rows_name_the_coast_and_carry_its_u_beside_a_null_server_block(tmp_path):
+    arrival, capture = _Sink(), _Sink()
+    em = sdb.Emitter((arrival, capture), reporter_id="", detector_version="t")
+    rx = _signal(1.2 / 1000, n_sweeps=32)
+    res = dechirp(rx, sample_rate_hz=FS, sweep_rate_hz_per_s=KAPPA, sweep_repetition_hz=SRF)
+    n = em.emit(result=res, cpi_start_utc=datetime(2026, 11, 12, 12, 0, 7, tzinfo=timezone.utc),
+                tdma_offset_samples=0, centre_hz=4_463_000.0, period_s=1.0,
+                expected=[], duration_s=32.0, anchor=_anchor(_coast_snap()))
+    assert n >= 1
+    for row in arrival.rows + capture.rows:
+        eng = row["engineering"]
+        assert eng["t_level"] == "coast"
+        assert eng["clock_state"] == "holdover"
+        assert eng["time_method"] == COAST_METHOD
+        assert eng["time_uncertainty_ns"] == "14400000"
+        assert eng["time_coverage_factor"] == "2"
+        # wd30 counts a row for offsets only by origin/u_epoch_ns: unchanged.
+        assert (row["u_epoch_ns"], row["origin"], row["a_level_provenance"]) == (None, "", "")
+
+
+def test_tier_rows_gain_no_coast_keys(tmp_path):
+    arrival, capture = _Sink(), _Sink()
+    em = sdb.Emitter((arrival, capture), reporter_id="", detector_version="t")
+    _emit(em)
+    for row in arrival.rows + capture.rows:
+        assert "clock_state" not in row["engineering"]
+        assert "time_uncertainty_ns" not in row["engineering"]
