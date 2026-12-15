@@ -249,8 +249,12 @@ def _emit(em, srf=SRF, year=2026):
                    expected=[], duration_s=32.0, anchor=None)
 
 
-def test_an_arrival_lands_in_the_sink_and_the_daily_jsonl_with_the_same_keys(tmp_path):
+def test_an_arrival_lands_in_the_sink_and_the_daily_jsonl_with_the_same_keys(tmp_path,
+                                                                            monkeypatch):
     import json
+    # The 30-day prune counts from the host's date: hold it at the row's
+    # date, so the file is not pruned once the real calendar moves on.
+    _host_date(monkeypatch, 2026, 11, 12)
     arrival, capture = _Sink(), _Sink()
     em = sdb.Emitter((arrival, capture), reporter_id="", detector_version="t",
                      state_dir=tmp_path)
